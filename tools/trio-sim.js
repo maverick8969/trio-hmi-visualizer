@@ -36,6 +36,13 @@ Steps (executed left to right; a --boot is inserted automatically if omitted)
   --input ch=0|1         Force a digital input (IN) channel; ch=clear releases it.
   --estop on|off         Press / release the E-stop.
   --fault name=on|off    Machine fault: ethercatDrop, meterCommsLoss.
+  --fe axis=units        Hold a following error on an axis (MPOS = DPOS - units);
+                         0 removes it. Over FE_LIMIT sets AXISSTATUS bit 8, which is
+                         in the default ERRORMASK (268): a motion error, WDOG off.
+  --limit axis:fwd|rev=on|off
+                         Trip / release an axis's hardware limit switch. Acts only
+                         if the program set FWD_IN / REV_IN on that axis; sets
+                         AXISSTATUS bit 4 / 5 and cancels motion into the limit.
   --expect "<what> <op> <value> [tol]"
                          Assert. ops: = != > < >= <= ~ (approx, tol default 0.5).
                          what: wdog | VR:24 | bit:24.0 | axis:1:MSPEED | op:20 |
@@ -49,6 +56,23 @@ Steps (executed left to right; a --boot is inserted automatically if omitted)
                          project's sim/scenarios.json) | path/to/file.json | .js module.
   --steps <file.json>    Run a step list ([{boot:true},{run:1000},...]) — same
                          format as js/sim/sim-scenarios.js — inline in the sequence.
+
+Motion model
+  --servo-period <us>    SERVO_PERIOD. Default: the project's MC_CONFIG.MCC, else 1000.
+                         Moves load and cancels act once per servo period, and
+                         TICKS counts servo periods.
+  --motion buffered|immediate
+                         buffered (default): a program's move waits in its PMOVE
+                         buffer until the next servo period, then runs at once if
+                         the axis is idle or waits in NTYPE; CANCEL / CANCEL(1) /
+                         CANCEL(2) act on the current move / NTYPE / everything.
+                         immediate: the pre-0.3 model (commands act at once, a new
+                         move replaces the running one).
+  --cancel-same-period   A CANCEL(2) also clears a move issued after it in the same
+                         servo period (one suspected firmware ordering).
+  --timeslice <ops>      Run each program at most <ops> statements per 1 ms tick, so
+                         a servo period can fall between any two statements. 0 (the
+                         default) runs one whole loop pass per tick.
 
 Modes / output
   --parse-only           Only parse the programs; report syntax errors and exit.
@@ -85,7 +109,7 @@ const round = (v) => (typeof v === 'number' && !Number.isInteger(v)) ? Math.roun
 
 // ---------------- argument parsing ----------------
 function parseArgs(argv) {
-  const o = { bas: null, autorun: null, steps: [], mode: 'run', snapshot: null, diff: null, tol: 1e-6, log: 'warn', compact: false, listFilter: '' };
+  const o = { bas: null, autorun: null, steps: [], mode: 'run', snapshot: null, diff: null, tol: 1e-6, log: 'warn', compact: false, listFilter: '', motion: {} };
   const peek = (i) => argv[i + 1];
   const need = (i, flag) => { const v = argv[i + 1]; if (v === undefined || (v.startsWith('--') && !/^--?\d/.test(v))) die(`${flag} needs a value`); return v; };
   for (let i = 0; i < argv.length; i++) {
@@ -122,6 +146,18 @@ function parseArgs(argv) {
         const m = /^(\w+)\s*=\s*(on|off|1|0|true|false)$/i.exec(need(i, a)); if (!m) die('--fault expects name=on|off');
         o.steps.push({ fault: { name: m[1], on: /^(on|1|true)$/i.test(m[2]) } }); i++; break;
       }
+      case '--fe': {
+        const m = /^(\d+)\s*=\s*(-?[\d.]+)$/.exec(need(i, a)); if (!m) die('--fe expects axis=units');
+        o.steps.push({ fe: { axis: +m[1], units: +m[2] } }); i++; break;
+      }
+      case '--limit': {
+        const m = /^(\d+)\s*:\s*(fwd|rev)\s*=\s*(on|off|1|0|true|false)$/i.exec(need(i, a)); if (!m) die('--limit expects axis:fwd|rev=on|off');
+        o.steps.push({ limit: { axis: +m[1], which: m[2].toLowerCase(), on: /^(on|1|true)$/i.test(m[3]) } }); i++; break;
+      }
+      case '--servo-period': { const v = num(need(i, a)); if (!(v > 0)) die('--servo-period must be > 0'); o.motion.servoPeriod = v; i++; break; }
+      case '--motion': { const v = need(i, a).toLowerCase(); if (v !== 'buffered' && v !== 'immediate') die('--motion expects buffered|immediate'); o.motion.motionModel = v; i++; break; }
+      case '--cancel-same-period': o.motion.cancelSamePeriod = true; break;
+      case '--timeslice': { const v = num(need(i, a)); if (!(v >= 0)) die('--timeslice must be >= 0'); o.motion.opsPerTick = v; i++; break; }
       case '--expect': {
         const parts = need(i, a).trim().split(/\s+/);
         if (parts.length < 3) die(`--expect needs "<what> <op> <value> [tol]", got: ${argv[i + 1]}`);
@@ -295,8 +331,9 @@ async function main() {
     return projectInfo.parseErrors ? 1 : 0;
   }
 
-  const sim = makeSim(project);
+  const sim = makeSim(project, o.motion);
   sim.reset();
+  projectInfo.motion = sim.motion;
 
   if (o.mode === 'globals') {
     sim.advance(18000);

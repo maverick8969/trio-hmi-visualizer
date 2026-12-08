@@ -61,6 +61,16 @@ Useful flags: `--set-bit mixer_controlword_vr.4=1`, `--input 12=1` (force IN), `
 `--list-globals pump` (name → VR index + value after boot), `--dump globals:zone`, `--dump VR:4000-4058`,
 `--dump io|axes|procs|drives|heaters|flows|table:0-59`, `--log all` (include PRINT output).
 
+Motion model (v0.3): moves go through the controller's buffers and load at the next servo period;
+`CANCEL` / `CANCEL(1)` / `CANCEL(2)` act on the current move / NTYPE / everything (see SIMULATOR.md,
+"Motion model"). `SERVO_PERIOD` comes from the project's `MC_CONFIG.MCC` (else 1000 us), and `TICKS`
+counts servo periods. Flags: `--servo-period <us>`, `--motion immediate` (the pre-0.3 model, to tell an
+engine change from a code change), `--cancel-same-period` (a `CANCEL(2)` also clears a move issued just
+after it), `--timeslice <ops>` (a servo period can fall between any two statements),
+`--fe <axis>=<units>` (hold a following error: past `FE_LIMIT` it is a motion error and the WDOG drops),
+`--limit <axis>:fwd|rev=on|off` (trip a hardware limit switch; acts only if the code set `FWD_IN`/`REV_IN`).
+`FS_LIMIT`/`RS_LIMIT` are enforced (AXISSTATUS bits 9/10) unless beyond `REP_DIST`.
+
 `--expect` targets: `wdog`, `VR:n`, `bit:n.b`, `axis:n:PARAM` (MSPEED, SPEED, MPOS, MTYPE…), `op:n`,
 `temp:overhead1|overhead2|overhead3|mixhead|deltapA|deltapB` (°F), `flow:pumpA|pumpB`,
 `nip:running|speed`, `mixer:rpm|running`, or any global name. Ops: `= != > < >= <= ~` (`~` takes a tolerance).
@@ -91,7 +101,8 @@ For repeatable checks, write a JSON file and run it with `--scenario path.json`:
 ]}]
 ```
 
-Step types: `boot`, `fastforward`, `run`, `set`, `setBit`, `estop`, `fault`, `expect`, `log`. There are no
+Step types: `boot`, `fastforward`, `run`, `set`, `setBit`, `estop`, `fault`, `fe` (`{ "axis": 0, "units": 1 }`),
+`limit` (`{ "axis": 0, "which": "rev", "on": true }`), `expect`, `log`. There are no
 built-in scenarios: `--scenario all`, `--scenario <name substring>` and `--list-scenarios` use the project's
 `sim/scenarios.json` (found under `--bas`). Keep the controller repo's scenarios there and run them on every
 change; add a scenario when you fix a bug.
