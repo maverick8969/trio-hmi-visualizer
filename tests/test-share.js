@@ -23,7 +23,7 @@ setBit('traverse_controlword_vr', C('controlbitinitmove'),1);
 setG('pumpa_rpm_setpoint',50); setG('pumpb_mix_ratio',1); setG('hmi_pumps_run',1);
 setG('niproll_inch_per_min_hz',1); setG('nip_speed_setpt',30);
 machine.setVr(5010, Math.floor(machine.getVr(5010))|1); // nip run
-run(sim,4000);
+run(sim,9000); // includes Line 2's 5 s delta-P pump start lead
 const ls=machine.getVr(4000);
 ck('share_line_state has motion bits', (ls & 1) && (ls & 2) && (ls & 4), 'VR4000='+ls+' (bin '+ls.toString(2)+')');
 ck('automode bit(16) in line_state', (ls & 16)!==0, 'ls='+ls);

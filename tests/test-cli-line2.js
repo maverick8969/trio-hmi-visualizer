@@ -26,7 +26,8 @@ r = sim(['--fast-boot', '--expect', 'wdog = 1', '--expect', 'VR:24 = 0x28', '--d
 check('fast-boot reaches 0x28', r.code === 0 && r.json.final.systemStatus === 40, r);
 check('kpi dump annotates VR names', r.json && r.json.dumps[0].values.kpi['4000'].name === 'share_line_state', r.json && r.json.dumps);
 
-r = sim(['--fast-boot', '--set', 'hmi_pumps_run=1,pumpa_rpm_setpoint=50', '--run', '4000', '--expect', 'axis:1:MSPEED ~ 50 6']);
+// 9 s: Line 2 holds a pump start 5 s while its delta-P valves open (DeltaP_Open_Lead_S)
+r = sim(['--fast-boot', '--set', 'hmi_pumps_run=1,pumpa_rpm_setpoint=50', '--run', '9000', '--expect', 'axis:1:MSPEED ~ 50 6']);
 check('pump drive + approx assertion', r.code === 0, r.json);
 
 console.log(`\n==== ${fails} Line 2 CLI test failures ====`);

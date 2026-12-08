@@ -18,7 +18,7 @@ setG('use_flow_meters',0);
 setG('pumpb_mix_ratio',1);
 setG('pumpa_rpm_setpoint',50);
 setG('hmi_pumps_run',1);
-run(sim, 4000);
+run(sim, 9000); // Line 2 holds a pump start 5 s for the delta-P valves (DeltaP_Open_Lead_S)
 const mA = machine.getAxisParam(1,'MSPEED'), mtA = machine.getAxisParam(1,'MTYPE');
 check('pump A MTYPE != idle', mtA!==0, 'mtype='+mtA);
 check('pump A MSPEED ramped ~50', mA>40 && mA<60, mA.toFixed(2));
