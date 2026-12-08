@@ -65,6 +65,24 @@ const cell = path.join(src, 'CELL_LOGIC.BAS');
 fs.writeFileSync(cell, fs.readFileSync(cell, 'utf8').replace('part_count = part_count + 1', 'part_count = part_count + 2'));
 r = sim([...run, '--diff', snap]);
 check('code change shows up in --diff', r.code === 1 && r.json.diff.changes.some(c => c.key === 'globals.part_count'), r.json && r.json.diff);
+// motion model: reported in project.motion; SERVO_PERIOD from MC_CONFIG.MCC
+r = sim(['--bas', tmp, '--run', '10']);
+check('motion defaults: buffered, 1000 us, no MC_CONFIG', r.code === 0 && r.json.project.motion.model === 'buffered' &&
+  r.json.project.motion.servoPeriod === 1000 && r.json.project.motion.servoPeriodSource === 'default', r.json && r.json.project);
+fs.writeFileSync(path.join(src, 'MC_CONFIG.MCC'), "' power-up config\r\nSERVO_PERIOD = 2000\r\n");
+r = sim(['--bas', tmp, '--run', '10']);
+check('SERVO_PERIOD read from MC_CONFIG.MCC', r.code === 0 && r.json.project.motion.servoPeriod === 2000 &&
+  /MC_CONFIG\.MCC$/.test(r.json.project.motion.servoPeriodSource), r.json && r.json.project);
+r = sim(['--bas', tmp, '--servo-period', '500', '--motion', 'immediate', '--cancel-same-period', '--timeslice', '50', '--run', '10']);
+const mo = r.json && r.json.project.motion;
+check('motion flags reach the sim', r.code === 0 && mo.servoPeriod === 500 && mo.servoPeriodSource === 'option' &&
+  mo.model === 'immediate' && mo.cancelSamePeriod === true && mo.opsPerTick === 50, mo);
+r = sim(['--bas', tmp, '--run', '10', '--fe', '0=0.2', '--limit', '0:rev=on', '--run', '10', '--expect', 'wdog >= 0']);
+check('--fe and --limit steps accepted', r.code === 0 && r.json.ok, r);
+r = sim(['--bas', tmp, '--motion', 'fast']);
+check('bad --motion value -> usage error', r.code === 2 && /buffered\|immediate/.test(r.stderr), r);
+r = sim(['--bas', tmp, '--limit', '0=on']);
+check('bad --limit value -> usage error', r.code === 2 && /axis:fwd\|rev/.test(r.stderr), r);
 fs.rmSync(tmp, { recursive: true, force: true });
 
 console.log(`\n==== ${fails} CLI test failures ====`);

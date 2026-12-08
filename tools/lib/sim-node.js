@@ -79,16 +79,36 @@ function loadProject(dir, opts = {}) {
   }
   let autorun = detectAutorun(dir, basFiles);
   if (opts.autorun) autorun = { name: opts.autorun.replace(/\.BAS$/i, '').toUpperCase(), proc: opts.autorunProc || 1, source: 'cli' };
-  return { dir, programs, files, errors, duplicates, autorun };
+  return { dir, programs, files, errors, duplicates, autorun, servo: detectServoPeriod(dir) };
+}
+
+// SERVO_PERIOD (us) from the project's MC_CONFIG.MCC, which the controller runs
+// at power-up before any program. Returns { us, source } or { us: 1000, source: 'default' }.
+function detectServoPeriod(dir) {
+  const hit = findFiles(dir, /^MC_CONFIG\.MCC$/i, 2)[0];
+  if (hit) {
+    const m = /^\s*SERVO_PERIOD\s*=\s*(\d+)/im.exec(fs.readFileSync(hit, 'utf8'));
+    if (m && +m[1] > 0) return { us: +m[1], source: path.relative(dir, hit) };
+  }
+  return { us: 1000, source: 'default' };
 }
 
 // Build a scenario-compatible sim object. `project` from loadProject().
+// opts: servoPeriod (us; default the project's MC_CONFIG.MCC, else 1000),
+// motionModel ('buffered' | 'immediate'), cancelSamePeriod, opsPerTick, onLog.
 function makeSim(project, opts = {}) {
   const sim = { project };
+  sim.motion = {
+    servoPeriod: opts.servoPeriod || (project.servo && project.servo.us) || 1000,
+    servoPeriodSource: opts.servoPeriod ? 'option' : (project.servo ? project.servo.source : 'default'),
+    model: opts.motionModel || 'buffered',
+    cancelSamePeriod: !!opts.cancelSamePeriod,
+    opsPerTick: opts.opsPerTick || 0,
+  };
   sim.reset = function () {
-    sim.machine = new TrioMachine({});
+    sim.machine = new TrioMachine({ servoPeriod: sim.motion.servoPeriod, motionModel: sim.motion.model, cancelSamePeriod: sim.motion.cancelSamePeriod });
     sim.plant = new TrioPlant(sim.machine, {});
-    sim.rt = new TrioRuntime(sim.machine, { onLog: opts.onLog || null });
+    sim.rt = new TrioRuntime(sim.machine, { onLog: opts.onLog || null, opsPerTick: sim.motion.opsPerTick });
     for (const name in project.programs) sim.rt.loadProgram(name, project.programs[name]);
     sim.rt.boot(project.autorun.name, project.autorun.proc);
   };
@@ -117,4 +137,4 @@ function loadProjectScenarios(dir) {
   return { file: hit, scenarios: x };
 }
 
-module.exports = { ROOT, DEFAULT_BAS_DIR, DEFAULT_HMI_DIR, findFiles, detectAutorun, loadProject, loadProjectScenarios, makeSim };
+module.exports = { ROOT, DEFAULT_BAS_DIR, DEFAULT_HMI_DIR, findFiles, detectAutorun, detectServoPeriod, loadProject, loadProjectScenarios, makeSim };

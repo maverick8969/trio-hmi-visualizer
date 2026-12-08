@@ -86,6 +86,8 @@
       else if (s.setBit) sim.setGbit(s.setBit.name, s.setBit.bit, s.setBit.value);
       else if (s.estop != null) sim.machine.pressEstop(s.estop);
       else if (s.fault) sim.machine.setFault(s.fault.name, s.fault.on);
+      else if (s.fe) sim.machine.setFollowingError(s.fe.axis, s.fe.units);
+      else if (s.limit) sim.machine.setLimitSwitch(s.limit.axis, s.limit.which, s.limit.on);
       else if (s.log) { /* narrative only */ }
       else if (s.expect) {
         const actual = resolveWhat(sim, s.expect.what);

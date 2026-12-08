@@ -32,7 +32,7 @@
     'P_GAIN', 'I_GAIN', 'D_GAIN', 'OV_GAIN', 'VFF_GAIN', 'DRIVE_MODE', 'DRIVE_PROFILE',
     'DRIVE_ENABLE', 'DRIVE_STATUS', 'DRIVE_CONTROL', 'REMAIN', 'ENDMOVE', 'VP_SPEED',
     'ADDAX_AXIS', 'CLOSE_WIN', 'OPEN_WIN', 'TRIGGER', 'VERIFY', 'MERGE', 'DATUM_IN',
-    'FWD_IN', 'REV_IN', 'FASTDEC', 'DECEL_ANGLE']);
+    'FWD_IN', 'REV_IN', 'FASTDEC', 'DECEL_ANGLE', 'ERRORMASK']);
 
   // Motion command verbs handled by the machine (act on BASE axis or AXIS() qualifier).
   const MOTION_CMDS = new Set(['FORWARD', 'REVERSE', 'CANCEL', 'RAPIDSTOP', 'DATUM', 'MOVE',
@@ -197,6 +197,11 @@
       this.simTime = 0;             // ms
       this.log = [];                // {t, level, proc, line, msg}
       this.maxOpsPerScan = (opts && opts.maxOpsPerScan) || 40000;
+      // Timeslicing: when set, a process runs at most this many ops per base
+      // tick and resumes mid-scan on the next one, so a servo period can fall
+      // between any two statements (as on the controller). 0 = one whole scan
+      // per tick (the default).
+      this.opsPerTick = (opts && opts.opsPerTick) || 0;
       this.halted = false;
       this.onLog = (opts && opts.onLog) || null;
     }
@@ -275,6 +280,7 @@
       const p = this.procByNum.get(num);
       if (p) {
         p.status = STOPPED;
+        if (this.machine.clearProcess) this.machine.clearProcess(p.num);
         this.procByNum.delete(num);
         this.processes = this.processes.filter(x => x !== p);
         if (this.procByName.get(p.name) === p) this.procByName.delete(p.name);
@@ -303,8 +309,9 @@
     tick(dtMs) {
       dtMs = dtMs || 1;
       this.simTime += dtMs;
-      // decrement per-process TICKS
-      for (const p of this.processes) p.ticks -= dtMs;
+      // decrement per-process TICKS: one count per servo period
+      const per = (this.machine.servoPeriod > 0 ? this.machine.servoPeriod : 1000) / 1000;
+      for (const p of this.processes) p.ticks -= dtMs / per;
       // run each active process one scan
       const snapshot = this.processes.slice();
       for (const p of snapshot) {
@@ -323,6 +330,7 @@
       p.lastScanOps = 0;
       while (budget-- > 0) {
         if (p.status !== RUNNING) return;
+        if (this.opsPerTick > 0 && p.lastScanOps >= this.opsPerTick) return; // preempted
         const op = ops[p.ip];
         if (!op) { this.endProcess(p); return; }
         p.curLine = op.line || p.curLine;
@@ -342,6 +350,7 @@
 
     endProcess(p) {
       p.status = STOPPED;
+      if (this.machine.clearProcess) this.machine.clearProcess(p.num);
       this.procByNum.delete(p.num);
       this.processes = this.processes.filter(x => x !== p);
       if (this.procByName.get(p.name) === p) this.procByName.delete(p.name);
@@ -399,12 +408,17 @@
         }
         case 'WAITLOADED': {
           if (op.mode === 'IDLE') {
-            const idle = this.machine.axisIdle ? this.machine.axisIdle(p.baseAxis) : true;
+            const idle = this.machine.axisIdle ? this.machine.axisIdle(p.baseAxis, p) : true;
             if (idle) { p.ip++; return false; }
             return true;
           }
-          // LOADED: yield exactly one slice so a preceding CANCEL/MOVE loads.
-          if (!op._waited) { op._waited = false; }
+          // LOADED: until nothing for the base axis waits in NTYPE, in this
+          // process's PMOVE or as an unapplied cancel.
+          if (this.machine.axisLoaded && this.machine.motionModel !== 'immediate') {
+            if (this.machine.axisLoaded(p.baseAxis, p)) { p.ip++; return false; }
+            return true;
+          }
+          // immediate model: yield exactly one slice
           p.ip++; return true;
         }
         case 'RUN': {
@@ -459,7 +473,9 @@
 
       // Motion commands
       if (MOTION_CMDS.has(name)) {
-        this.machine.motion(name, axisOf(), cargs().concat(args()), p);
+        const r = this.machine.motion(name, axisOf(), cargs().concat(args()), p);
+        // PMOVE full: stay on this statement and try again next tick
+        if (r && r.block) return { yield: true, handledIp: true };
         return {};
       }
 
@@ -659,6 +675,8 @@
         case 'TIME$': return this.machine.timeString ? this.machine.timeString() : '00:00:00';
         case 'DATE$': return this.machine.dateString ? this.machine.dateString() : '01/01/2025';
         case 'RUN_ERROR': return p ? p.runError : 0;
+        case 'MOTION_ERROR': return this.machine.motionError || 0;
+        case 'ERROR_AXIS': return this.machine.errorAxis != null ? this.machine.errorAxis : -1;
         case 'ERROR_LINE': return p ? p.errorLine : 0;
       }
       if (AXIS_PARAMS.has(uname)) return this.machine.getAxisParam(p ? p.baseAxis : 0, uname, p);

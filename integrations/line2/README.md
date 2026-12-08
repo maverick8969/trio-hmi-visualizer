@@ -44,6 +44,13 @@ tag the release (`git tag v0.2.0 && git push origin v0.2.0`), then change `ref` 
 Moving the Line 2 repo to v0.2.0 or later requires step 3 first (its scenarios are no longer built in).
 For CI, pass the same tag as `ref:` on the `actions/checkout` step that fetches this repo.
 
+**v0.3.0 (motion model).** Moves now go through the controller's buffers and cancels act at the next servo
+period (SIMULATOR.md, "Motion model"). Before moving a line repo to it:
+- Copy `MC_CONFIG.MCC` into the staged folder (`sim/stage.js`), so the simulator runs at the line's real
+  `SERVO_PERIOD` (Line 1: 2000 us, so `TICKS` count 2 ms). Without it the simulator assumes 1000 us.
+- Run the scenarios and the harness on both lines. If a result changes, rerun with `--motion immediate`
+  (the v0.2 model) to tell an engine change from a code change.
+
 ## Running this repo's engine tests against Line 2
 
 The Line 2 code is not stored here. Engine tests that exercise real Line 2 behavior read it from a

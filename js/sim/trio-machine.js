@@ -10,7 +10,21 @@
 //
 // The VM calls: getVr/setVr, getAxisParam/setAxisParam, motion,
 // op/readOp, inRead, ain, getAout/setAout, dvIn/setDvOut, tableGet/
-// tableSet, getWdog/setWdog, ethercat/coRead/coWrite, step, axisIdle.
+// tableSet, getWdog/setWdog, ethercat/coRead/coWrite, step, axisIdle,
+// axisLoaded, clearProcess.
+//
+// Motion model (motionModel 'buffered', the default): a move a program
+// issues waits in that process's one-deep PMOVE buffer and is loaded at the
+// next servo period into the axis's current move (MTYPE) if the axis is idle,
+// else into its next-move buffer (NTYPE), where it runs once the current move
+// ends. A second move while PMOVE is still full blocks the program. CANCEL
+// stops the current move (the NTYPE move then runs), CANCEL(1) clears NTYPE,
+// CANCEL(2) clears the current move, NTYPE and the PMOVE buffers for the
+// axis; all of them, and RAPIDSTOP, take effect at the next servo period.
+// cancelSamePeriod: a CANCEL(2) also clears a move issued after it in the
+// same servo period (one suspected firmware ordering; off by default).
+// motionModel 'immediate' keeps the old behaviour: every command acts at once
+// and a new move replaces the running one.
 // ============================================================
 (function (root, factory) {
   if (typeof module !== 'undefined' && module.exports) module.exports = factory();
@@ -19,6 +33,12 @@
   'use strict';
 
   const MTYPE_IDLE = 0, MTYPE_MOVE = 1, MTYPE_MOVEABS = 2, MTYPE_FORWARD = 10, MTYPE_REVERSE = 11;
+  // move verbs that go through the PMOVE / NTYPE buffers, and their MTYPE
+  const MOVE_MTYPE = { MOVE: MTYPE_MOVE, MOVEABS: MTYPE_MOVEABS, FORWARD: MTYPE_FORWARD, REVERSE: MTYPE_REVERSE };
+  // Trio default ERRORMASK: comms error (2), remote drive error (3), following error (8)
+  const DEFAULT_ERRORMASK = 268;
+  const LIMIT_BITS = 16 | 32 | 512 | 1024;   // live: hardware and soft limits
+  const LATCHED_BITS = 256;                  // following error, cleared by DATUM(0)
 
   class Axis {
     constructor(num) {
@@ -38,6 +58,9 @@
       this.homed = 0;
       this.params = {};     // misc axis params (gains, ratios, config)
       this.faultFollowing = false;
+      this.next = null;     // NTYPE: buffered move {cmd, args}
+      this.feInject = 0;    // injected following error (units): MPOS = DPOS - feInject
+      this.limitHit = { fwd: false, rev: false }; // injected hardware limit switches
     }
   }
 
@@ -62,7 +85,15 @@
       this.dvInVals = new Float64Array(32);   // thermocouple/RTD device inputs (centi-degC)
       this.dvOutVals = new Float64Array(32);
       this.wdog = 0;
-      this.servoPeriod = 1000; // us
+      this.servoPeriod = opts.servoPeriod || 1000; // us (SERVO_PERIOD)
+      this.motionModel = opts.motionModel || 'buffered';   // 'buffered' | 'immediate'
+      this.cancelSamePeriod = !!opts.cancelSamePeriod;
+      this._servoAccUs = 0;
+      this._seq = 0;
+      this._reqs = [];          // cancels waiting for the next servo period
+      this.pmove = new Map();   // process number -> {axis, cmd, args, seq}
+      this.motionError = 0;
+      this.errorAxis = -1;
       this.ethercatState = 0;  // 0=init/stopped,1=preop,2=safeop,3=op
       this.vrSink = opts.vrSink || null;   // optional external store (browser vrStore mirror)
       this.startEpoch = opts.startEpochMs || 0;
@@ -156,7 +187,10 @@
         case 'DECEL': return ax.decel;
         case 'MPOS': return ax.mpos;
         case 'DPOS': return ax.dpos;
-        case 'MTYPE': case 'NTYPE': return ax.mtype;
+        case 'MTYPE': return ax.mtype;
+        case 'NTYPE': return this.motionModel === 'immediate' ? ax.mtype : (ax.next ? MOVE_MTYPE[ax.next.cmd] : MTYPE_IDLE);
+        case 'FE': return ax.dpos - ax.mpos;
+        case 'ERRORMASK': return ax.params.ERRORMASK !== undefined ? ax.params.ERRORMASK : DEFAULT_ERRORMASK;
         case 'AXISSTATUS': return ax.axisstatus;
         case 'SERVO': return ax.servo;
         case 'AXIS_ENABLE': case 'DRIVE_ENABLE': return ax.enable;
@@ -171,8 +205,8 @@
         case 'SPEED': ax.sp = val; break;
         case 'ACCEL': ax.accel = Math.abs(val) || ax.accel; break;
         case 'DECEL': ax.decel = Math.abs(val) || ax.decel; break;
-        case 'MPOS': ax.mpos = val; break;
-        case 'DPOS': ax.dpos = val; break;
+        case 'MPOS': ax.mpos = val; ax.dpos = val + ax.feInject; break;
+        case 'DPOS': ax.dpos = val; ax.mpos = val - ax.feInject; break;
         case 'MTYPE': ax.mtype = val; break;
         case 'SERVO': ax.servo = val ? 1 : 0; break;
         case 'AXIS_ENABLE': case 'DRIVE_ENABLE': ax.enable = val ? 1 : 0; break;
@@ -181,25 +215,135 @@
       }
     }
 
-    axisIdle(n) { return this.axis(n).mtype === MTYPE_IDLE; }
+    // WAIT IDLE: nothing running, buffered or waiting to load on the axis.
+    axisIdle(n, proc) {
+      const ax = this.axis(n);
+      if (this.motionModel === 'immediate') return ax.mtype === MTYPE_IDLE;
+      return ax.mtype === MTYPE_IDLE && this.axisLoaded(n, proc);
+    }
+    // WAIT LOADED: no move left in NTYPE or in the process's PMOVE for the
+    // axis, and no cancel waiting for the next servo period.
+    axisLoaded(n, proc) {
+      n = Math.round(n);
+      const ax = this.axis(n);
+      if (ax.next) return false;
+      if (this._reqs.some(r => r.axis === n || r.axis === -1)) return false;
+      if (proc) { const e = this.pmove.get(proc.num); if (e && e.axis === n) return false; }
+      return true;
+    }
+    // A stopped process loses its PMOVE move (called by the runtime).
+    clearProcess(num) { this.pmove.delete(num); }
 
-    motion(cmd, n, args) {
-      if (cmd === 'RAPIDSTOP') { for (const ax of this.axes) { ax.dir = 0; ax.moveTarget = null; } return; }
+    // Returns {block: true} when the program must wait (PMOVE full).
+    motion(cmd, n, args, proc) {
+      if (this.motionModel === 'immediate' || !proc) return this._motionNow(cmd, n, args);
+      if (cmd === 'RAPIDSTOP') { this._reqs.push({ axis: -1, mode: 2, seq: ++this._seq }); return; }
+      n = Math.round(n);
+      if (cmd === 'CANCEL') {
+        const mode = args.length ? Math.round(args[0]) : 0;
+        this._reqs.push({ axis: n, mode, seq: ++this._seq });
+        return;
+      }
+      if (MOVE_MTYPE[cmd] !== undefined) {
+        if (this.pmove.has(proc.num)) return { block: true };
+        this.pmove.set(proc.num, { axis: n, cmd, args: args.slice(), seq: ++this._seq });
+        return;
+      }
+      return this._motionNow(cmd, n, args);
+    }
+
+    // Act at once: terminal / test-harness commands, the immediate model, and
+    // the verbs not routed through the move buffers (DATUM, DEFPOS).
+    _motionNow(cmd, n, args) {
+      if (cmd === 'RAPIDSTOP') { for (const ax of this.axes) { ax.dir = 0; ax.moveTarget = null; ax.next = null; } return; }
       const ax = this.axis(n);
       switch (cmd) {
-        case 'FORWARD': ax.dir = 1; ax.mtype = MTYPE_FORWARD; ax.moveTarget = null; break;
-        case 'REVERSE': ax.dir = -1; ax.mtype = MTYPE_REVERSE; ax.moveTarget = null; break;
-        case 'CANCEL': ax.dir = 0; ax.moveTarget = null; break; // decel to 0, then idle
+        case 'FORWARD': case 'REVERSE': case 'MOVE': case 'MOVEABS': this._startMove(ax, cmd, args); break;
+        case 'CANCEL': {
+          const mode = args.length ? Math.round(args[0]) : 0;
+          if (mode !== 1) { ax.dir = 0; ax.moveTarget = null; } // decel to 0, then idle
+          if (mode >= 1) ax.next = null;
+          if (mode === 2) for (const [k, e] of this.pmove) if (e.axis === ax.num) this.pmove.delete(k);
+          break;
+        }
         case 'DATUM':
-          if (args.length && Math.round(args[0]) === 0) { ax.axisstatus = 0; ax.faultFollowing = false; }
+          if (args.length && Math.round(args[0]) === 0) {
+            // clears latched axis errors and the motion error
+            for (const a of this.axes) { a.axisstatus &= ~LATCHED_BITS; a.faultFollowing = false; }
+            ax.axisstatus = 0; this.motionError = 0; this.errorAxis = -1;
+          }
           else { ax.homed = 1; ax.mpos = 0; ax.dpos = 0; ax.mtype = MTYPE_IDLE; }
           break;
         case 'DEFPOS': if (args.length) { ax.mpos = args[0]; ax.dpos = args[0]; } break;
-        case 'MOVE': if (args.length) { ax.moveTarget = ax.mpos + args[0]; ax.dir = Math.sign(args[0]) || 1; ax.mtype = MTYPE_MOVE; } break;
-        case 'MOVEABS': if (args.length) { ax.moveTarget = args[0]; ax.dir = Math.sign(args[0] - ax.mpos) || 1; ax.mtype = MTYPE_MOVEABS; } break;
         default: break;
       }
     }
+
+    _startMove(ax, cmd, args) {
+      switch (cmd) {
+        case 'FORWARD': ax.dir = 1; ax.mtype = MTYPE_FORWARD; ax.moveTarget = null; break;
+        case 'REVERSE': ax.dir = -1; ax.mtype = MTYPE_REVERSE; ax.moveTarget = null; break;
+        case 'MOVE': if (args.length) { ax.moveTarget = ax.dpos + args[0]; ax.dir = Math.sign(args[0]) || 1; ax.mtype = MTYPE_MOVE; } break;
+        case 'MOVEABS': if (args.length) { ax.moveTarget = args[0]; ax.dir = Math.sign(args[0] - ax.dpos) || 1; ax.mtype = MTYPE_MOVEABS; } break;
+        default: break;
+      }
+    }
+
+    // Once per servo period: apply the cancels issued since the last one, then
+    // load PMOVE moves into MTYPE (axis idle) or NTYPE (NTYPE empty).
+    _servoUpdate() {
+      const reqs = this._reqs; this._reqs = [];
+      for (const r of reqs) {
+        const axes = r.axis === -1 ? this.axes : [this.axis(r.axis)];
+        for (const ax of axes) {
+          if (r.mode !== 1) { ax.dir = 0; ax.moveTarget = null; }
+          if (r.mode >= 1) ax.next = null;
+          if (r.mode === 2) {
+            for (const [k, e] of this.pmove) {
+              if (e.axis === ax.num && (this.cancelSamePeriod || e.seq < r.seq)) this.pmove.delete(k);
+            }
+          }
+        }
+      }
+      const pending = [...this.pmove.entries()].sort((a, b) => a[1].seq - b[1].seq);
+      for (const [k, e] of pending) {
+        const ax = this.axis(e.axis);
+        if (ax.mtype === MTYPE_IDLE && !ax.next) { this._startMove(ax, e.cmd, e.args); this.pmove.delete(k); }
+        else if (!ax.next) { ax.next = { cmd: e.cmd, args: e.args }; this.pmove.delete(k); }
+      }
+    }
+
+    // Live limit bits (4, 5, 9, 10); a move heading into an active limit is
+    // cancelled with NTYPE (it decelerates at FASTDEC if set, else DECEL).
+    _limits(ax) {
+      const p = ax.params;
+      const repOk = (lim) => p.REP_DIST === undefined || Math.abs(lim) <= p.REP_DIST;
+      const fwdSoft = p.FS_LIMIT !== undefined && repOk(p.FS_LIMIT) && ax.dpos >= p.FS_LIMIT;
+      const revSoft = p.RS_LIMIT !== undefined && repOk(p.RS_LIMIT) && ax.dpos <= p.RS_LIMIT;
+      const fwdHard = ax.limitHit.fwd && p.FWD_IN !== undefined && p.FWD_IN >= 0;
+      const revHard = ax.limitHit.rev && p.REV_IN !== undefined && p.REV_IN >= 0;
+      ax.axisstatus = (ax.axisstatus & ~LIMIT_BITS) | (fwdHard ? 16 : 0) | (revHard ? 32 : 0) |
+        (fwdSoft ? 512 : 0) | (revSoft ? 1024 : 0);
+      const heading = ax.moveTarget != null ? Math.sign(ax.moveTarget - ax.dpos) : ax.dir;
+      if ((heading > 0 && (fwdSoft || fwdHard)) || (heading < 0 && (revSoft || revHard))) {
+        ax.dir = 0; ax.moveTarget = null; ax.next = null; ax.limitStop = true;
+      }
+    }
+
+    // Following error against FE_LIMIT (bit 8, latched until DATUM(0)); any
+    // AXISSTATUS bit in ERRORMASK is a motion error, which drops the WDOG.
+    _errors(ax) {
+      const feLimit = ax.params.FE_LIMIT;
+      if (feLimit !== undefined && Math.abs(ax.dpos - ax.mpos) > feLimit) ax.axisstatus |= 256;
+      const mask = ax.params.ERRORMASK !== undefined ? ax.params.ERRORMASK : DEFAULT_ERRORMASK;
+      if ((ax.axisstatus & mask) && !this.motionError) {
+        this.motionError = 1; this.errorAxis = ax.num; this.wdog = 0;
+      }
+    }
+
+    // Test hooks: a following error held on an axis, a hardware limit switch.
+    setFollowingError(n, units) { this.axis(n).feInject = +units || 0; }
+    setLimitSwitch(n, which, on) { this.axis(n).limitHit[which === 'fwd' ? 'fwd' : 'rev'] = !!on; }
 
     // ---- EtherCAT / CoE / Modbus stubs (return healthy) ----
     // ETHERCAT(func, slot, [vr...]) — function-code dispatch.
@@ -252,6 +396,11 @@
     step(dtMs, rt) {
       this._simMs = rt ? rt.simTime : (this._simMs || 0) + dtMs;
       const dt = dtMs / 1000;
+      if (this.motionModel !== 'immediate') {
+        this._servoAccUs += dtMs * 1000;
+        const per = this.servoPeriod > 0 ? this.servoPeriod : 1000;
+        while (this._servoAccUs >= per) { this._servoAccUs -= per; this._servoUpdate(); }
+      }
       for (const ax of this.axes) {
         // External (VFD/analog) axes: the plant owns mspeed; just integrate pos.
         if (this.externalAxes[ax.num]) {
@@ -268,14 +417,14 @@
         let target;
         if (!torque) {
           target = 0;
-          if (Math.abs(ax.mspeed) < 1e-6) { ax.mspeed = 0; if (ax.mtype !== MTYPE_IDLE) ax.mtype = MTYPE_IDLE; ax.dir = 0; }
+          if (Math.abs(ax.mspeed) < 1e-6) { ax.mspeed = 0; if (ax.mtype !== MTYPE_IDLE) ax.mtype = MTYPE_IDLE; ax.dir = 0; ax.next = null; }
         } else if (ax.moveTarget != null) {
           // point move (MOVE/MOVEABS): trapezoidal profile — cruise at SPEED,
           // then decelerate so the axis stops ON target (no overshoot/hunting).
-          const remain = ax.moveTarget - ax.mpos;
+          const remain = ax.moveTarget - ax.dpos;
           const absR = Math.abs(remain);
           if (absR < 0.01 && Math.abs(ax.mspeed) < 0.05) {
-            ax.mpos = ax.moveTarget; ax.moveTarget = null; ax.dir = 0; ax.mtype = MTYPE_IDLE; target = 0;
+            ax.dpos = ax.moveTarget; ax.mspeed = 0; ax.moveTarget = null; ax.dir = 0; ax.mtype = MTYPE_IDLE; target = 0;
           } else {
             const vStop = Math.sqrt(2 * (ax.decel || 1000) * absR); // speed that still stops in `remain`
             target = Math.sign(remain) * Math.min(ax.sp, vStop);
@@ -284,16 +433,21 @@
           target = ax.dir * ax.sp;
         }
         // ramp mspeed toward target
-        const rate = (Math.abs(target) > Math.abs(ax.mspeed) ? ax.accel : ax.decel) || 1000;
+        let rate = (Math.abs(target) > Math.abs(ax.mspeed) ? ax.accel : ax.decel) || 1000;
+        if (ax.limitStop && ax.params.FASTDEC > 0 && Math.abs(target) < Math.abs(ax.mspeed)) rate = ax.params.FASTDEC;
         const dv = rate * dt;
         if (ax.mspeed < target) ax.mspeed = Math.min(target, ax.mspeed + dv);
         else if (ax.mspeed > target) ax.mspeed = Math.max(target, ax.mspeed - dv);
         // settle to idle when stopped & not commanded
-        if (ax.dir === 0 && ax.moveTarget == null && Math.abs(ax.mspeed) < 1e-3) { ax.mspeed = 0; if (torque || ax.mtype !== MTYPE_IDLE) ax.mtype = MTYPE_IDLE; }
-        // integrate position. Rotary (rpm) axes advance in revs (mspeed/60);
-        // linear axes (traverse, nip) advance mpos += mspeed*dt (units/sec).
-        ax.mpos += (this.rpmAxes[ax.num] ? (ax.mspeed / 60) : ax.mspeed) * dt;
-        ax.dpos = ax.mpos;
+        if (ax.dir === 0 && ax.moveTarget == null && Math.abs(ax.mspeed) < 1e-3) { ax.mspeed = 0; if (torque || ax.mtype !== MTYPE_IDLE) ax.mtype = MTYPE_IDLE; ax.limitStop = false; }
+        // integrate the demand position. Rotary (rpm) axes advance in revs
+        // (mspeed/60); linear axes (traverse, nip) advance mspeed*dt (units/sec).
+        ax.dpos += (this.rpmAxes[ax.num] ? (ax.mspeed / 60) : ax.mspeed) * dt;
+        ax.mpos = ax.dpos - ax.feInject;
+        // the current move has ended: the NTYPE move starts
+        if (torque && ax.mtype === MTYPE_IDLE && ax.next) { const nx = ax.next; ax.next = null; this._startMove(ax, nx.cmd, nx.args); }
+        this._limits(ax);
+        this._errors(ax);
       }
     }
 

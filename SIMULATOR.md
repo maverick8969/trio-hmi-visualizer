@@ -62,9 +62,48 @@ program (see **Interactive HMI** below).
 
 The engine covers the TrioBASIC language subset the parser recognises (`IF`/`WHILE`/`REPEAT`/`FOR`/
 `GOTO`/`GOSUB`, `GLOBAL`/`CONSTANT`/`DIM`/`LOCAL`, `RUN`/`STOP`/`PROC_STATUS`, `WDOG`, `WA`, bit
-operations, `TABLE`, `USER_PID`), servo axes with `FORWARD`/`REVERSE`/`CANCEL`/`MOVEABS`/`DATUM` and
-`SPEED`/`ACCEL`/`DECEL` ramps, digital and analog I/O, EtherCAT and Modbus stubs with fault injection,
-and an E-stop / watchdog / STO model.
+operations, `TABLE`, `USER_PID`), servo axes with `FORWARD`/`REVERSE`/`CANCEL`/`MOVE`/`MOVEABS`/`DATUM`,
+`SPEED`/`ACCEL`/`DECEL` ramps and the controller's move buffers (below), digital and analog I/O, EtherCAT
+and Modbus stubs with fault injection, and an E-stop / watchdog / STO model.
+
+### Motion model (v0.3)
+
+How the controller sequences motion, because code can depend on it:
+
+- **Buffers.** A move a program issues (`MOVE`, `MOVEABS`, `FORWARD`, `REVERSE`) goes into that process's
+  one-deep **PMOVE** buffer. At the next servo period it is loaded into the axis's current move (**MTYPE**)
+  if the axis is idle, otherwise into its next-move buffer (**NTYPE**), where it starts when the current move
+  ends. A new move therefore never replaces a running one. Three moves fit (MTYPE, NTYPE, PMOVE); the program
+  stops on a fourth until there is room. `MTYPE` still reads idle in the scan that issued the first move.
+- **CANCEL.** `CANCEL` decelerates the current move to a stop (`MTYPE` stays set until it has stopped),
+  and then the NTYPE move runs. `CANCEL(1)` clears NTYPE only. `CANCEL(2)` clears the current move, NTYPE and
+  the PMOVE buffers for the axis. `RAPIDSTOP` does that on every axis. All of them act at the next servo
+  period. A move issued after a `CANCEL(2)` in the same period survives it, unless
+  `--cancel-same-period` is set: then it is cleared with the rest, one suspected firmware ordering. Use it to
+  check that code is safe either way.
+- **Waits.** `WAIT LOADED` returns when nothing for the base axis is left in NTYPE, in this process's PMOVE or
+  as a pending cancel. `WAIT IDLE` also needs MTYPE idle. A program that stops loses its PMOVE move.
+- **Servo period.** `SERVO_PERIOD` comes from the project's `MC_CONFIG.MCC` (else 1000 us, or
+  `--servo-period`). Moves load and cancels act once per period, and `TICKS` counts periods: with 2000 us,
+  `TICKS = 1000` is 2 s.
+- **Timeslicing.** By default a program runs one whole loop pass per 1 ms tick, so a servo period never falls
+  inside a pass. `--timeslice <ops>` caps each program at that many statements per tick and resumes it
+  mid-pass on the next, which lets a period fall between any two statements, as on the controller.
+- **Limits.** `FS_LIMIT`/`RS_LIMIT` stop a move heading past them (it decelerates at `FASTDEC` if set, else
+  `DECEL`), and set AXISSTATUS bit 9/10 while `DPOS` is beyond them. A limit further out than `REP_DIST` is
+  ignored, as on the controller. A hardware limit switch is tripped with `--limit <axis>:fwd|rev=on`.
+  It acts only on an axis whose code set `FWD_IN`/`REV_IN`, and sets bit 4/5. The input channel itself is
+  not changed, because the simulator shows inputs in their logical (active = 1) state and does not model
+  `INVERT_IN`.
+- **Following error and motion errors.** `MPOS` equals `DPOS` unless `--fe <axis>=<units>` holds an error.
+  Past `FE_LIMIT` that sets AXISSTATUS bit 8 (latched). Any AXISSTATUS bit in `ERRORMASK` (default 268: bits 2,
+  3, 8) is a motion error: `MOTION_ERROR` = 1, `ERROR_AXIS` set, WDOG off. `DATUM(0)` clears it once the
+  cause has gone.
+- **Old model.** `--motion immediate` restores the pre-0.3 behaviour (every command at once, a new move
+  replaces the running one, no buffers), to tell an engine change from a code change.
+
+`DATUM` and `DEFPOS` still act at once, and `MOVEMODIFY`, `MOVECIRC`, `CONNECT`, `CAM` and the other linked
+moves are accepted but not modelled.
 
 ### Plant physics (simple & tunable)
 
